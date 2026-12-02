@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"time"
@@ -27,11 +28,8 @@ func (s server) Check(ctx context.Context, r *decision.CheckRequest) (*decision.
 	if !match.Valid() {
 		return nil, status.Error(codes.InvalidArgument, "valid subject, action and resource required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
-	defer cancel()
 	effect, err := s.lookup(ctx, match)
 	if err != nil {
-		log.Printf("policy lookup: %v", err)
 		return nil, status.Error(codes.Unavailable, "policy store unavailable")
 	}
 	reason := "no_matching_policy"
@@ -42,20 +40,42 @@ func (s server) Check(ctx context.Context, r *decision.CheckRequest) (*decision.
 }
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	ctx, cancel := transport.Context()
 	defer cancel()
 	db, err := policy.Open()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer db.Close()
+
+	cache := &policyCache{load: (policy.Store{DB: db}).Snapshot, now: time.Now}
+	if err := cache.refresh(ctx); err != nil {
+		return fmt.Errorf("load initial policy snapshot: %w", err)
+	}
 	listener, err := net.Listen("tcp", transport.Env("GRPC_ADDR", ":9090"))
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
+	refreshCtx, stopRefresh := context.WithCancel(ctx)
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		cache.run(refreshCtx)
+	}()
+	defer func() {
+		stopRefresh()
+		<-refreshDone
+	}()
+
 	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(8192))
-	decision.RegisterDecisionServiceServer(grpcServer, server{lookup: policy.Store{DB: db}.Effect, replica: transport.Env("REPLICA", "decision-local")})
+	decision.RegisterDecisionServiceServer(grpcServer, server{lookup: cache.lookup, replica: transport.Env("REPLICA", "decision-local")})
 	probe := health.NewServer()
 	healthpb.RegisterHealthServer(grpcServer, probe)
 	go func() {
@@ -65,7 +85,5 @@ func main() {
 		defer timer.Stop()
 		grpcServer.GracefulStop()
 	}()
-	if err := grpcServer.Serve(listener); err != nil {
-		log.Fatal(err)
-	}
+	return grpcServer.Serve(listener)
 }

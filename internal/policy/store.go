@@ -3,7 +3,6 @@ package policy
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"os"
 	"strings"
 	"time"
@@ -103,11 +102,24 @@ func (s Store) Delete(ctx context.Context, id int64) error {
 	return err
 }
 
-func (s Store) Effect(ctx context.Context, m Match) (string, error) {
-	var effect string
-	err := s.DB.QueryRowContext(ctx, "SELECT effect FROM policies WHERE subject=$1 AND action=$2 AND resource=$3", m.Subject, m.Action, m.Resource).Scan(&effect)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+// Snapshot loads all policies from one database statement.
+func (s Store) Snapshot(ctx context.Context) (map[Match]string, error) {
+	rows, err := s.DB.QueryContext(ctx, "SELECT "+columns+" FROM policies")
+	if err != nil {
+		return nil, err
 	}
-	return effect, err
+	defer rows.Close()
+
+	effects := make(map[Match]string)
+	for rows.Next() {
+		rule, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		effects[rule.Match] = rule.Effect
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return effects, nil
 }

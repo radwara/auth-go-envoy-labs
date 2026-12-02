@@ -12,8 +12,8 @@ flowchart LR
     Jobs -->|gRPC Check over HTTP/2| Gateway
     Gateway -->|round robin| A["Go decision replica A"]
     Gateway -->|round robin| B["Go decision replica B"]
-    A -->|SQL lookup| DB
-    B -->|SQL lookup| DB
+    A -->|Startup and periodic snapshot load| DB
+    B -->|Startup and periodic snapshot load| DB
 ```
 
 Envoy exposes three loopback ports on the host. The REST listener on 8080 routes policy and job traffic. The gRPC listener on 9090 routes the typed `Check` call to two identical decision replicas. The admin listener on 9901 exposes cluster and Prometheus-format stats for the lab.
@@ -36,9 +36,9 @@ sequenceDiagram
     E->>P: HTTP route
     P->>E: gRPC Check with 2 s deadline
     E->>D: HTTP/2 using healthy endpoints
-    D->>S: Indexed exact-match SELECT with 750 ms deadline
+    Note over D,S: Startup and two-minute refresh: load all policies from PostgreSQL
+    D->>D: Match against the current snapshot
     alt Matching allow or deny rule
-        S-->>D: Effect
         D-->>P: Explicit result via Envoy
     else No matching rule
         S-->>D: No rows
@@ -72,9 +72,9 @@ The submitter holds the mutex through admission and insertion into the status ma
 | --- | --- |
 | Exact-match rules, with one row per subject/action/resource | The SQL uniqueness constraint gives the same lookup semantics across replicas and reports conflicts clearly. Wildcards, groups, and policy precedence would change the data model. |
 | Default deny with explicit dependency errors | An absent row yields a normal deny. Store outages yield gRPC `Unavailable`, REST `503`, or a failed job so clients can distinguish dependency failure from a policy result. |
-| Shared PostgreSQL with per-process connection pools | A committed change is visible on the next decision query. This keeps the learning lab focused on request flow. It couples both planes to database availability and adds a DB round trip to every check. The lab uses the same development DB identity for both planes. |
+| Shared PostgreSQL with per-process connection pools | Each decision replica loads a full snapshot before serving and refreshes it every two minutes. Checks read the local snapshot. Policy writes become visible after each replica refreshes. The lab uses the same development DB identity for both planes. |
 | Read-only gRPC retry | The gRPC route permits one retry on configured transport failures or an eligible gRPC status. The 850 ms attempt timeout and 1.8 s route timeout fit inside the 2 s client deadline. Envoy retries gRPC statuses in response headers. REST writes and job submission have no configured retry. |
-| Active probes and bounded requests | Envoy uses HTTP probes for control and jobs and gRPC health for each decision replica. The decision probe reports process readiness after startup, and individual checks can still fail if PostgreSQL goes down. The decision cluster disables panic routing and bounds connections, pending requests, in-flight requests, and concurrent retries. |
+| Active probes and bounded requests | Envoy uses HTTP probes for control and jobs and gRPC health for each decision replica. The decision probe reports process readiness after the initial load. On refresh failure, checks use the last good snapshot until it reaches five minutes of age, then return `Unavailable` until a refresh succeeds. The decision cluster disables panic routing and bounds connections, pending requests, in-flight requests, and concurrent retries. |
 | Bounded process-local job state | Four workers limit concurrency, a 16-entry queue absorbs short bursts, and a 100-job history caps retained state. Job records are transient. Restart clears the queue and job IDs. |
 | Local plaintext | Compose uses loopback publishing, local database credentials, and plaintext HTTP/2. The caller supplies the subject for the learning exercise. Client authentication, TLS/mTLS, and independent database roles are production concerns. The optional [TLS and mTLS exercise](tls-lab.md) terminates HTTPS at a separate Envoy instance. |
 
