@@ -19,3 +19,7 @@ smoke:
 .PHONY: smoke-tls
 smoke-tls:
 	bash scripts/smoke-tls.sh
+
+.PHONY: smoke-kubernetes
+smoke-kubernetes:
+	bash scripts/smoke-kubernetes.sh
