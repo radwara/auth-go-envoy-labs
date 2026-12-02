@@ -2,30 +2,66 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	decision "authzlab/api/decision/v1"
+	"authzlab/internal/policy"
 	"authzlab/internal/transport"
 	"authzlab/internal/worker"
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	ctx, cancel := transport.Context()
 	defer cancel()
+	db, err := policy.Open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	store := worker.Store{DB: db}
+	migrateCtx, stopMigration := context.WithTimeout(ctx, 5*time.Second)
+	err = store.Migrate(migrateCtx)
+	stopMigration()
+	if err != nil {
+		return err
+	}
 	conn, err := transport.DecisionClient()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer conn.Close()
 	client := decision.NewDecisionServiceClient(conn)
-	pool := worker.New(4, 16, 100, func(ctx context.Context, input worker.Input) (*decision.CheckResponse, error) {
-		return transport.Check(ctx, client, input)
-	})
-	defer pool.Close()
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(pollCtx, store, func(ctx context.Context, input worker.Input) (*decision.CheckResponse, error) {
+			return transport.Check(ctx, client, input)
+		})
+	}()
+	defer func() {
+		stopPoll()
+		<-done
+	}()
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := db.PingContext(r.Context()); err != nil {
+			transport.Error(w, 503, "database unavailable")
+			return
+		}
+		w.WriteHeader(204)
+	})
 	mux.HandleFunc("POST /jobs", func(w http.ResponseWriter, r *http.Request) {
 		var input worker.Input
 		if !transport.Read(w, r, &input) {
@@ -35,10 +71,16 @@ func main() {
 			transport.Error(w, 400, "valid subject, action and resource required")
 			return
 		}
-		job, err := pool.Submit(input)
+		job, err := store.Submit(r.Context(), input)
 		if err != nil {
 			w.Header().Set("Retry-After", "1")
-			transport.Error(w, 503, err.Error())
+			message := "job store unavailable"
+			if errors.Is(err, worker.ErrFull) {
+				message = err.Error()
+			} else {
+				log.Printf("submit job: %v", err)
+			}
+			transport.Error(w, 503, message)
 			return
 		}
 		w.Header().Set("Location", "/jobs/"+strconv.FormatUint(job.ID, 10))
@@ -50,14 +92,17 @@ func main() {
 			transport.Error(w, 400, "invalid job ID")
 			return
 		}
-		job, ok := pool.Get(id)
-		if !ok {
+		job, err := store.Get(r.Context(), id)
+		if errors.Is(err, sql.ErrNoRows) {
 			transport.Error(w, 404, "job not found")
+			return
+		}
+		if err != nil {
+			log.Printf("get job: %v", err)
+			transport.Error(w, 503, "job store unavailable")
 			return
 		}
 		transport.Write(w, 200, job)
 	})
-	if err := transport.Serve(ctx, transport.Env("HTTP_ADDR", ":8082"), mux); err != nil {
-		log.Print(err)
-	}
+	return transport.Serve(ctx, transport.Env("HTTP_ADDR", ":8082"), mux)
 }

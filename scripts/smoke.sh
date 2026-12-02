@@ -4,8 +4,21 @@ base="http://127.0.0.1:8080"
 body=$(mktemp)
 stopped=''
 id=''
+job=''
+recovery_job=''
+exhausted_job=''
+jobs_stopped=false
 cleanup() {
   if [[ -n "$stopped" ]]; then docker compose start "$stopped" >/dev/null || true; fi
+  if [[ "$jobs_stopped" == true ]]; then docker compose start jobs >/dev/null || true; fi
+  local job_id
+  for job_id in "$job" "$recovery_job" "$exhausted_job"; do
+    if [[ "$job_id" =~ ^[0-9]+$ ]]; then
+      docker compose exec -T postgres psql -U lab -d authz -q -v ON_ERROR_STOP=1 -v job="$job_id" >/dev/null <<'SQL' || true
+DELETE FROM jobs WHERE id = :'job';
+SQL
+    fi
+  done
   if [[ -n "$id" ]]; then curl -fsS --max-time 5 -X DELETE "$base/policies/$id" >/dev/null || true; fi
   rm -f "$body"
 }
@@ -67,12 +80,47 @@ expect 200 -H "$header" -d "$input" "$base/authorize"
 json '.allowed == true and .reason == "explicit_allow"'
 expect 202 -H "$header" -d "$input" "$base/jobs"
 job=$(jq -er '.id' "$body")
-for _ in {1..20}; do
-  expect 200 "$base/jobs/$job"
-  if [[ $(jq -r '.status' "$body") == succeeded ]]; then break; fi
-  sleep 0.25
-done
-json '.status == "succeeded" and .result.allowed == true'
+json '.status == "queued"'
+await_job() {
+  local job_id=$1
+  for _ in {1..60}; do
+    if expect 200 "$base/jobs/$job_id" && json '.status == "succeeded" and .result.allowed == true'; then return 0; fi
+    sleep 0.25
+  done
+  echo "Job $job_id did not succeed" >&2
+  return 1
+}
+await_job "$job"
+
+# Restart re-runs the migration against the existing database and must preserve
+# completed status. Seed a previously claimed job with an expired lease.
+jobs_stopped=true
+docker compose stop jobs
+recovery_job=$(docker compose exec -T postgres psql -U lab -d authz -Atq -v ON_ERROR_STOP=1 -v job="$job" <<'SQL'
+INSERT INTO jobs (subject, action, resource, status, attempt, lease_until)
+SELECT subject, action, resource, 'running', 1, now() - interval '1 second'
+FROM jobs WHERE id = :'job' RETURNING id;
+SQL
+)
+[[ "$recovery_job" =~ ^[0-9]+$ ]]
+exhausted_job=$(docker compose exec -T postgres psql -U lab -d authz -Atq -v ON_ERROR_STOP=1 -v job="$job" <<'SQL'
+INSERT INTO jobs (subject, action, resource, status, attempt, lease_until)
+SELECT subject, action, resource, 'running', 3, now() - interval '1 second'
+FROM jobs WHERE id = :'job' RETURNING id;
+SQL
+)
+[[ "$exhausted_job" =~ ^[0-9]+$ ]]
+docker compose start jobs
+jobs_stopped=false
+await_job "$job"
+await_job "$recovery_job"
+attempt=$(docker compose exec -T postgres psql -U lab -d authz -Atq -v ON_ERROR_STOP=1 -v job="$recovery_job" <<'SQL'
+SELECT attempt FROM jobs WHERE id = :'job';
+SQL
+)
+[[ "$attempt" == 2 ]]
+expect 200 "$base/jobs/$exhausted_job"
+json '.status == "failed" and .error == "job attempts exhausted" and (has("result") | not)'
 
 stopped=decision-a
 docker compose stop "$stopped"
@@ -89,4 +137,4 @@ expect 404 "$base/policies/$id"
 expect 200 -H "$header" -d "$input" "$base/authorize"
 json '.allowed == false and .reason == "no_matching_policy"'
 id=''
-echo 'Passed policy CRUD, gRPC, jobs, replica failover, and proxy metrics checks'
+echo 'Passed policy CRUD, gRPC, durable jobs and lease recovery, replica failover, and proxy metrics checks'

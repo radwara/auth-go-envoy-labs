@@ -52,19 +52,17 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    Submit["POST /jobs"] --> Lock["Validate, lock, check capacity"]
-    Lock -->|queue full| Reject["503 + Retry-After"]
-    Lock -->|accepted| Queue["Buffered channel of 16"]
-    Lock -->|accepted| Poll["202 + job ID"]
-    Queue --> Worker["One of four goroutines"]
-    Worker --> Running["Write running under mutex"]
-    Running --> Call["Release mutex and call gRPC"]
-    Call --> Done["Write succeeded or failed under mutex"]
-    Done --> History["Retain up to 100 jobs total"]
-    Get["GET /jobs/{id}"] --> History
+    Submit["POST /jobs"] --> Queue["Persist queued job in PostgreSQL"]
+    Queue -->|at capacity| Reject["503 + Retry-After"]
+    Queue -->|committed| Accepted["202 + job ID"]
+    Queue --> Poll["Poll every second and claim free worker slots"]
+    Poll --> Check["gRPC Check through Envoy"]
+    Check --> Finish["Persist result if the attempt still owns the lease"]
+    Poll -->|expired lease| Poll
+    Get["GET /jobs/{id}"] --> Queue
 ```
 
-The submitter holds the mutex through admission and insertion into the status map. A worker that receives the job can only publish `running` after that insertion. Workers hold the mutex for state transitions and release it before network I/O. When the history limit is reached, the next accepted job evicts the oldest completed job. Shutdown stops HTTP admission, closes the channel under the same mutex, and waits for workers to drain. A denied decision still represents a successful job because gRPC returned a decision.
+The jobs service bounds admission to 20 queued or running jobs and runs at most four workers per process. PostgreSQL row locks prevent overlapping claims and let pollers skip locked rows. A claim leases a job for 15 seconds. Expired leases can be reclaimed up to three attempts. Completion requires the current attempt and a live lease. A denied decision is a successful job if the RPC returns a decision. Shutdown stops polling and waits for claimed jobs. Queued and terminal jobs remain in PostgreSQL across restarts.
 
 ## Design decisions
 
@@ -75,7 +73,7 @@ The submitter holds the mutex through admission and insertion into the status ma
 | Shared PostgreSQL with per-process connection pools | A committed change is visible on the next decision query. This keeps the learning lab focused on request flow. It couples both planes to database availability and adds a DB round trip to every check. The lab uses the same development DB identity for both planes. |
 | Read-only gRPC retry | The gRPC route permits one retry on configured transport failures or an eligible gRPC status. The 850 ms attempt timeout and 1.8 s route timeout fit inside the 2 s client deadline. Envoy retries gRPC statuses in response headers. REST writes and job submission have no configured retry. |
 | Active probes and bounded requests | Envoy uses HTTP probes for control and jobs and gRPC health for each decision replica. The decision probe reports process readiness after startup, and individual checks can still fail if PostgreSQL goes down. The decision cluster disables panic routing and bounds connections, pending requests, in-flight requests, and concurrent retries. |
-| Bounded process-local job state | Four workers limit concurrency, a 16-entry queue absorbs short bursts, and a 100-job history caps retained state. Job records are transient. Restart clears the queue and job IDs. |
+| Durable job state | Four workers limit per-process concurrency and admission bounds outstanding jobs. PostgreSQL retains accepted jobs and results across restarts. |
 | Local plaintext | Compose uses loopback publishing, local database credentials, and plaintext HTTP/2. The caller supplies the subject for the learning exercise. Client authentication, TLS/mTLS, and independent database roles are production concerns. The optional [TLS and mTLS exercise](tls-lab.md) terminates HTTPS at a separate Envoy instance. |
 
 See the [Envoy router documentation](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter) for retry conditions and response-header behavior.
