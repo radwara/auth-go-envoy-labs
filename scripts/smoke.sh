@@ -50,21 +50,36 @@ json --argjson id "$id" 'any(.[]; .id == $id)'
 expect 200 -X PUT -H "$header" -d "$deny" "$base/policies/$id"
 json '.effect == "deny"'
 
-replicas=''
-for _ in {1..16}; do
-  if expect 200 -H "$header" -d "$input" "$base/authorize"; then
-    json '.allowed == false and .reason == "explicit_deny"'
-    replicas="$replicas $(jq -er '.replica' "$body")"
-    if [[ "$replicas" == *decision-a* && "$replicas" == *decision-b* ]]; then break; fi
-  fi
-  sleep 1
-done
-[[ "$replicas" == *decision-a* && "$replicas" == *decision-b* ]]
+# Each replica refreshes independently every two minutes. Allow one full
+# interval plus startup, query, and polling margin for each write.
+await_decision() {
+  local allowed=$1 reason=$2
+  shift 2
+  local deadline=$((SECONDS + 150))
+  local replica
+  local seen=' '
+  while (( SECONDS < deadline )); do
+    if expect 200 -H "$header" -d "$input" "$base/authorize" &&
+       json --argjson allowed "$allowed" --arg reason "$reason" '.allowed == $allowed and .reason == $reason'; then
+      replica=$(jq -er '.replica' "$body")
+      seen="$seen$replica "
+      local missing=false
+      for replica in "$@"; do
+        if [[ "$seen" != *" $replica "* ]]; then missing=true; fi
+      done
+      if [[ "$missing" == false ]]; then return 0; fi
+    fi
+    sleep 1
+  done
+  printf 'Timed out waiting for %s on replicas %s\n' "$reason" "$*" >&2
+  return 1
+}
+
+await_decision false explicit_deny decision-a decision-b
 echo "Observed both decision replicas"
 
 expect 200 -X PUT -H "$header" -d "$rule" "$base/policies/$id"
-expect 200 -H "$header" -d "$input" "$base/authorize"
-json '.allowed == true and .reason == "explicit_allow"'
+await_decision true explicit_allow decision-a decision-b
 expect 202 -H "$header" -d "$input" "$base/jobs"
 job=$(jq -er '.id' "$body")
 for _ in {1..20}; do
@@ -86,7 +101,6 @@ grep -q '^envoy_cluster_upstream_rq_total.*decision' "$body"
 
 expect 204 -X DELETE "$base/policies/$id"
 expect 404 "$base/policies/$id"
-expect 200 -H "$header" -d "$input" "$base/authorize"
-json '.allowed == false and .reason == "no_matching_policy"'
+await_decision false no_matching_policy decision-b
 id=''
 echo 'Passed policy CRUD, gRPC, jobs, replica failover, and proxy metrics checks'
