@@ -40,11 +40,9 @@ sequenceDiagram
     D->>D: Match against the current snapshot
     alt Matching allow or deny rule
         D-->>P: Explicit result via Envoy
-    else No matching rule
-        S-->>D: No rows
+    else No matching rule in snapshot
         D-->>P: Deny via Envoy
-    else Database error
-        S-->>D: Error
+    else Snapshot missing or stale
         D-->>P: gRPC Unavailable via Envoy
     end
     P-->>C: 200 with decision or 503 via Envoy
@@ -71,7 +69,7 @@ The submitter holds the mutex through admission and insertion into the status ma
 | Decision | Reason and tradeoff |
 | --- | --- |
 | Exact-match rules, with one row per subject/action/resource | The SQL uniqueness constraint gives the same lookup semantics across replicas and reports conflicts clearly. Wildcards, groups, and policy precedence would change the data model. |
-| Default deny with explicit dependency errors | An absent row yields a normal deny. Store outages yield gRPC `Unavailable`, REST `503`, or a failed job so clients can distinguish dependency failure from a policy result. |
+| Default deny with explicit dependency errors | An absent rule yields a normal deny. Missing or stale snapshots yield gRPC `Unavailable`, REST `503`, or a failed job so clients can distinguish dependency failure from a policy result. |
 | Shared PostgreSQL with per-process connection pools | Each decision replica loads a full snapshot before serving and refreshes it every two minutes. Checks read the local snapshot. Policy writes become visible after each replica refreshes. The lab uses the same development DB identity for both planes. |
 | Read-only gRPC retry | The gRPC route permits one retry on configured transport failures or an eligible gRPC status. The 850 ms attempt timeout and 1.8 s route timeout fit inside the 2 s client deadline. Envoy retries gRPC statuses in response headers. REST writes and job submission have no configured retry. |
 | Active probes and bounded requests | Envoy uses HTTP probes for control and jobs and gRPC health for each decision replica. The decision probe reports process readiness after the initial load. On refresh failure, checks use the last good snapshot until it reaches five minutes of age, then return `Unavailable` until a refresh succeeds. The decision cluster disables panic routing and bounds connections, pending requests, in-flight requests, and concurrent retries. |
