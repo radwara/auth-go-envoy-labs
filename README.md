@@ -71,3 +71,9 @@ protoc --go_out=. --go_opt=paths=source_relative \
   --go-grpc_out=. --go-grpc_opt=paths=source_relative \
   api/decision/v1/decision.proto
 ```
+
+## Kubernetes lab
+
+Run `make smoke-kubernetes` with Docker, kind, kubectl, curl, and jq. It builds the local image, creates a disposable kind cluster, validates and applies the manifests, and checks policy CRUD, authorization through two decision pods, and job completion. The script uses localhost port 18080 and deletes its cluster on exit.
+
+PostgreSQL initializes the policy schema on a fresh persistent volume. Its StatefulSet keeps the volume across pod restarts. The Envoy configuration reuses the Compose routes and resolves the headless decision Service so each ready pod has its own upstream endpoint. The smoke run uses local lab credentials and binds the port forward to loopback. Compose remains available through the existing Make targets.
