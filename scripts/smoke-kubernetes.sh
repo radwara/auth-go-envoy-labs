@@ -4,8 +4,6 @@ set -euo pipefail
 # This workflow owns a fresh, disposable kind cluster.
 cluster="authz-smoke-$$"
 context="kind-$cluster"
-local_port=18080
-base="http://127.0.0.1:$local_port"
 work=$(mktemp -d)
 created=false
 forward_pid=''
@@ -23,7 +21,8 @@ docker build -t auth-go-envoy-labs:local .
 kind load docker-image auth-go-envoy-labs:local --name "$cluster"
 
 # Reuse the Compose Envoy configuration with one headless DNS endpoint.
-sed 's/address: decision-a, port_value: 9090/address: decision, port_value: 9090/' deploy/envoy.yaml |
+sed -e 's/address: decision-a, port_value: 9090/address: decision, port_value: 9090/' \
+  -e 's/address: 0.0.0.0, port_value: 9901/address: 127.0.0.1, port_value: 9901/' deploy/envoy.yaml |
   awk '/socket_address: \{address: decision, port_value: 9090\}/{print; exit} {print}' >"$work/envoy.yaml"
 k create configmap envoy-config --from-file=envoy.yaml="$work/envoy.yaml"
 k create configmap postgres-schema --from-file=001-policies.sql=deploy/schema.sql
@@ -37,9 +36,19 @@ k apply -f deploy/kubernetes/apps.yaml -f deploy/kubernetes/envoy.yaml
 for deployment in control decision jobs envoy; do
   k rollout status "deployment/$deployment" --timeout=120s
 done
-k port-forward --address 127.0.0.1 svc/envoy "$local_port:8080" >"$work/forward.log" 2>&1 &
+k port-forward --address 127.0.0.1 svc/envoy :8080 >"$work/forward.log" 2>&1 &
 forward_pid=$!
+local_port=''
 for _ in {1..30}; do
+  if ! kill -0 "$forward_pid" 2>/dev/null; then cat "$work/forward.log" >&2; exit 1; fi
+  local_port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) -> 8080$/\1/p' "$work/forward.log")
+  if [[ "$local_port" =~ ^[0-9]+$ ]]; then break; fi
+  sleep 1
+done
+if [[ ! "$local_port" =~ ^[0-9]+$ ]]; then cat "$work/forward.log" >&2; exit 1; fi
+base="http://127.0.0.1:$local_port"
+for _ in {1..30}; do
+  if ! kill -0 "$forward_pid" 2>/dev/null; then cat "$work/forward.log" >&2; exit 1; fi
   if curl -fsS --max-time 2 "$base/healthz" >/dev/null 2>&1; then break; fi
   sleep 1
 done
@@ -64,7 +73,13 @@ request 200 "$base/policies/$id"
 jq -e '.effect == "allow"' "$work/body" >/dev/null
 request 200 "$base/policies"
 jq -e --argjson id "$id" 'any(.[]; .id == $id)' "$work/body" >/dev/null
+deny=$(jq -c '.effect = "deny"' <<<"$rule")
+request 200 -X PUT -H "$header" -d "$deny" "$base/policies/$id"
+request 200 "$base/policies/$id"
+jq -e '.effect == "deny"' "$work/body" >/dev/null
 request 200 -X PUT -H "$header" -d "$rule" "$base/policies/$id"
+request 200 "$base/policies/$id"
+jq -e '.effect == "allow"' "$work/body" >/dev/null
 
 # Restart the decision pods so the startup snapshots include the smoke policy.
 k rollout restart deployment/decision
