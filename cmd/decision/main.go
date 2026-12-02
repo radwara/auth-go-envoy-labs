@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	decision "authzlab/api/decision/v1"
@@ -63,20 +64,17 @@ func run() error {
 		return err
 	}
 
-	refreshCtx, stopRefresh := context.WithCancel(ctx)
-	refreshDone := make(chan struct{})
-	go func() {
-		defer close(refreshDone)
-		cache.run(refreshCtx)
-	}()
-	defer func() {
-		stopRefresh()
-		<-refreshDone
-	}()
-
 	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(8192))
 	decision.RegisterDecisionServiceServer(grpcServer, server{lookup: cache.lookup, replica: transport.Env("REPLICA", "decision-local")})
 	probe := health.NewServer()
+	backgroundCtx, stopBackground := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	background.Go(func() { cache.run(backgroundCtx) })
+	background.Go(func() { cache.reportReadiness(backgroundCtx, probe) })
+	defer func() {
+		stopBackground()
+		background.Wait()
+	}()
 	healthpb.RegisterHealthServer(grpcServer, probe)
 	go func() {
 		<-ctx.Done()

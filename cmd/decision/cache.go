@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"authzlab/internal/policy"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 const (
@@ -46,8 +48,8 @@ func (c *policyCache) lookup(ctx context.Context, match policy.Match) (string, e
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	snapshot := c.current.Load()
-	if snapshot == nil || c.now().Sub(snapshot.loadedAt) >= maxSnapshotAge {
+	snapshot := c.freshSnapshot()
+	if snapshot == nil {
 		return "", errSnapshotUnavailable
 	}
 	return snapshot.effects[match], nil
@@ -64,6 +66,33 @@ func (c *policyCache) run(ctx context.Context) {
 			if err := c.refresh(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("refresh policy snapshot: %v", err)
 			}
+		}
+	}
+}
+
+// freshSnapshot provides the same age rule to decisions and readiness.
+func (c *policyCache) freshSnapshot() *policySnapshot {
+	snapshot := c.current.Load()
+	if snapshot == nil || c.now().Sub(snapshot.loadedAt) >= maxSnapshotAge {
+		return nil
+	}
+	return snapshot
+}
+
+func (c *policyCache) reportReadiness(ctx context.Context, probe *health.Server) {
+	// Sample independently of refresh so a slow load cannot hold readiness open.
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		status := healthpb.HealthCheckResponse_NOT_SERVING
+		if c.freshSnapshot() != nil {
+			status = healthpb.HealthCheckResponse_SERVING
+		}
+		probe.SetServingStatus("", status)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }
