@@ -54,9 +54,13 @@ func run() error {
 		stopPoll()
 		<-done
 	}()
+	return transport.Serve(ctx, transport.Env("HTTP_ADDR", ":8082"), jobsHandler(store))
+}
+
+func jobsHandler(store worker.Store) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := db.PingContext(r.Context()); err != nil {
+		if err := store.DB.PingContext(r.Context()); err != nil {
 			transport.Error(w, 503, "database unavailable")
 			return
 		}
@@ -104,5 +108,5 @@ func run() error {
 		}
 		transport.Write(w, 200, job)
 	})
-	return transport.Serve(ctx, transport.Env("HTTP_ADDR", ":8082"), mux)
+	return mux
 }
