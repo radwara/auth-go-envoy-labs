@@ -51,7 +51,13 @@ services:
   jobs:
     <<: *go
     command: ["/app/jobs"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      envoy:
+        condition: service_started
     environment:
+      DATABASE_URL: postgres://lab:lab@postgres:5432/authz?sslmode=disable
       DECISION_TARGET: envoy:9090
     stop_grace_period: 25s
 

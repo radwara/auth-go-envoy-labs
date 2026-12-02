@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,91 +9,69 @@ import (
 	decision "authzlab/api/decision/v1"
 )
 
-func TestPoolBoundsActiveAndQueuedJobs(t *testing.T) {
-	entered := make(chan struct{}, 3)
-	release := make(chan struct{})
-	pool := New(2, 1, 4, func(ctx context.Context, _ Input) (*decision.CheckResponse, error) {
-		entered <- struct{}{}
-		select {
-		case <-release:
-			return &decision.CheckResponse{Allowed: true}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	})
-	defer pool.Close()
-	for i := 0; i < 2; i++ {
-		if _, err := pool.Submit(Input{}); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-entered:
-		case <-time.After(time.Second):
-			t.Fatal("worker did not start")
-		}
-	}
-	queued, err := pool.Submit(Input{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if queued.Status != "queued" {
-		t.Fatalf("status = %s", queued.Status)
-	}
-	if _, err := pool.Submit(Input{}); !errors.Is(err, ErrFull) {
-		t.Fatalf("submit error = %v", err)
-	}
-	close(release)
-	pool.Close()
-	job, ok := pool.Get(queued.ID)
-	if !ok || job.Status != "succeeded" || job.Result == nil || !job.Result.Allowed {
-		t.Fatalf("queued job after shutdown = %+v", job)
-	}
+type testQueue struct {
+	capacities chan int
+	finished   chan Result
 }
 
-func TestPoolEvictsOnlyTerminalJobsAtRetentionCapacity(t *testing.T) {
+func (q *testQueue) claim(_ context.Context, capacity int) ([]claim, error) {
+	q.capacities <- capacity
+	jobs := make([]claim, capacity)
+	for i := range jobs {
+		jobs[i].id = int64(i + 1)
+	}
+	return jobs, nil
+}
+
+func (q *testQueue) finish(_ context.Context, _ claim, result Result, err error) error {
+	q.finished <- result
+	return err
+}
+
+func TestPollClaimsOnlyFreeWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		q := &testQueue{capacities: make(chan int, 4), finished: make(chan Result, 8)}
 		release := make(chan struct{})
-		pool := New(1, 2, 2, func(_ context.Context, input Input) (*decision.CheckResponse, error) {
-			if input.Subject == "active" {
+		done := make(chan struct{})
+		defer func() {
+			cancel()
+			close(release)
+			<-done
+		}()
+		go func() {
+			defer close(done)
+			run(ctx, q, func(_ context.Context, _ Input) (*decision.CheckResponse, error) {
 				<-release
-			}
-			return &decision.CheckResponse{Allowed: true}, nil
-		})
-		defer pool.Close()
-		defer close(release)
-
-		completed, err := pool.Submit(Input{Subject: "completed"})
-		if err != nil {
-			t.Fatal(err)
-		}
+				return &decision.CheckResponse{Reason: "explicit_deny"}, nil
+			})
+		}()
 		synctest.Wait()
-		if job, ok := pool.Get(completed.ID); !ok || job.Status != "succeeded" {
-			t.Fatalf("completed job before reaching capacity = %+v, found %t", job, ok)
+		if len(q.capacities) != 0 {
+			t.Fatal("polled before the first tick")
 		}
-		active, err := pool.Submit(Input{Subject: "active"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		time.Sleep(time.Second)
 		synctest.Wait()
-		if _, ok := pool.Get(completed.ID); !ok {
-			t.Fatal("completed job was evicted before reaching capacity")
+		if len(q.capacities) != 1 || <-q.capacities != workerCount {
+			t.Fatalf("claim capacities = %v", q.capacities)
 		}
-
-		queued, err := pool.Submit(Input{Subject: "queued"})
-		if err != nil {
-			t.Fatal(err)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if len(q.capacities) != 0 {
+			t.Fatalf("polled with all workers busy: %v", q.capacities)
 		}
-		if _, ok := pool.Get(completed.ID); ok {
-			t.Fatal("completed job was retained after submitting at capacity")
+		release <- struct{}{}
+		synctest.Wait()
+		if len(q.finished) != 1 {
+			t.Fatal("expected one completed job")
 		}
-		if _, err := pool.Submit(Input{}); !errors.Is(err, ErrFull) {
-			t.Fatalf("submit with only non-terminal jobs at capacity = %v, want ErrFull", err)
+		if result := <-q.finished; result.Allowed || result.Reason != "explicit_deny" {
+			t.Fatalf("result = %+v", result)
 		}
-		if job, ok := pool.Get(active.ID); !ok || job.Status != "running" {
-			t.Fatalf("running job at capacity = %+v, found %t", job, ok)
-		}
-		if job, ok := pool.Get(queued.ID); !ok || job.Status != "queued" {
-			t.Fatalf("queued job at capacity = %+v, found %t", job, ok)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if len(q.capacities) != 1 || <-q.capacities != 1 {
+			t.Fatalf("claim capacities after one completion = %v", q.capacities)
 		}
 	})
 }

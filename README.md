@@ -1,6 +1,6 @@
 # Go Authorization and Envoy Lab
 
-An interview lab with a Go policy control plane, a two-replica gRPC decision plane, and a concurrent Go job service. Envoy handles HTTP routing, gRPC load balancing, active health checks, bounded retries, circuit breakers, access logs, and Prometheus-format metrics. PostgreSQL stores authorization policies.
+An interview lab with a Go policy control plane, a two-replica gRPC decision plane, and a concurrent Go job service. Envoy handles HTTP routing, gRPC load balancing, active health checks, bounded retries, circuit breakers, access logs, and Prometheus-format metrics. PostgreSQL stores authorization policies and job status.
 
 - [Architecture, diagrams, and design decisions](docs/architecture.md)
 - [TLS and mTLS exercise](docs/tls-lab.md)
@@ -17,6 +17,8 @@ make up
 make smoke
 make down
 ```
+
+The jobs service applies an idempotent schema migration at startup, including on existing volumes. It polls once per second and keeps accepted jobs and results across restarts. Jobs from the previous in-memory service cannot be recovered.
 
 The smoke test creates a temporary policy, exercises CRUD, calls both decision replicas, runs an asynchronous job, then stops one replica and verifies the survivor serves requests. It starts the stopped replica again during cleanup. `make down` preserves the PostgreSQL volume.
 

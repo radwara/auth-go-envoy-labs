@@ -19,3 +19,7 @@ smoke:
 .PHONY: smoke-tls
 smoke-tls:
 	bash scripts/smoke-tls.sh
+
+.PHONY: test-jobs-postgres
+test-jobs-postgres:
+	bash scripts/test-jobs-postgres.sh
